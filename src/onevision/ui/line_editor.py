@@ -101,17 +101,6 @@ ALIGN_TOOL = "image_align"
 # 12/16 사용자: 범용(부품 영역)이 기본 → 평소 보이는 값은 최소한. 나머지는 접힌 [고급] 칸
 ALIGN_COMMON = ("min_score", "match_scale", "scale_change_max")
 ALIGN_MORE = ("scale_nominal", "place_comp_x", "place_comp_y")
-ALIGN_RIM = (
-    "edge_strength",
-    "max_angle",
-    "border_width",
-    "rim_outline",
-    "rim_first",
-    "wide_search",
-    "fine_half",
-    "skip_fine_score",
-    "outline_ng",
-)
 ALIGN_REGION = ("region_turn",)
 RIM_INSET = 90  # [테두리로 채우기]: 테두리 안쪽 이 폭(px)만 남기고 가운데는 제외 (면마다 다른 안쪽 무늬)
 LIMITS = (
@@ -1137,30 +1126,17 @@ class LineEditorPage(QWidget):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 4, 0, 0)
         lay.setSpacing(10)
-        how, how_layout = card("")
-        how_layout.addWidget(label("맞추는 방법", "title"))
-        row = QHBoxLayout()
-        self.align_mode = QButtonGroup(self)
-        for i, name in enumerate(("부품 테두리 (자동)", "부품 영역 (직접 지정)")):
-            button = QPushButton(name)
-            button.setCheckable(True)
-            button.setObjectName("tab")
-            button.setStyleSheet(
-                "QPushButton#tab { padding: 5px 12px; }"
-                f" QPushButton#tab:checked {{ background: {theme.TEAL}; color: white; border-color: {theme.TEAL}; }}"
-            )
-            self.align_mode.addButton(button, i)
-            row.addWidget(button)
-        row.addStretch(1)
-        self.align_mode.idClicked.connect(self._align_mode_picked)
-        how_layout.addLayout(row)
-        self.align_note = label("", "muted")
-        self.align_note.setWordWrap(True)
-        how_layout.addWidget(self.align_note)
-        lay.addWidget(how)
         region, region_layout = card("")
         self.region_card = region
         region_layout.addWidget(label("부품 영역", "title"))
+        # 12/16 사용자: 범용으로 갈 것이므로 부품 테두리 방식은 화면에서 뺌 (영역 없는 옛 레시피는 운전에서 그대로 동작)
+        note = label(
+            "그린 영역 안만 기준 이미지와 비교해 위치를 맞춥니다. 바로 전 검사 자리에서 출발하고, 맞지 않으면 넓게"
+            " 다시 찾습니다. 지그·배경처럼 부품과 같이 움직이지 않는 곳은 영역에서 빼세요.",
+            "muted",
+        )
+        note.setWordWrap(True)
+        region_layout.addWidget(note)
         buttons = QGridLayout()
         fill = QPushButton("테두리로 채우기")
         fill.setToolTip(f"기준 이미지의 부품 테두리를 찾아 영역으로 넣고, 안쪽 {RIM_INSET} px 밖 가운데는 제외합니다")
@@ -1210,7 +1186,7 @@ class LineEditorPage(QWidget):
         except DomainError:
             specs = {}
         rows = {"basic": 0, "more": 0}
-        for key in (k for k in ALIGN_COMMON + ALIGN_REGION + ALIGN_MORE + ALIGN_RIM if k in specs):
+        for key in (k for k in ALIGN_COMMON + ALIGN_REGION + ALIGN_MORE if k in specs):
             spec = specs[key]
             where = "basic" if key in ALIGN_COMMON + ALIGN_REGION else "more"
             grid = basic if where == "basic" else more
@@ -1262,22 +1238,10 @@ class LineEditorPage(QWidget):
             return
         c = self._align_config()
         region = self.draft.region_of(self.align_node)
-        mode = self.align_mode.button(1 if region is not None else 0)
-        if mode is not None:
-            mode.setChecked(True)
         if region is None:
-            self.align_note.setText(
-                "부품의 밝은 테두리(윤곽)를 자동으로 찾아 기준 이미지에 맞춥니다. 테두리가 없거나 다른 모양의 부품은"
-                " [부품 영역]으로 바꾸세요."
+            self.region_info.setText(
+                "부품 영역이 없습니다. [테두리로 채우기]를 누르거나 [영역 다시 그리기]로 그리세요."
             )
-        else:
-            self.align_note.setText(
-                "그린 영역 안만 기준 이미지와 비교해 맞춥니다. 바로 전 검사 자리에서 출발하고, 맞지 않으면 넓게"
-                " 다시 찾습니다. 지그·배경처럼 부품과 같이 움직이지 않는 곳은 영역에서 빼세요."
-            )
-        self.region_card.setVisible(region is not None or bool(self.canvas.region_draw))
-        if region is None:
-            self.region_info.setText("[부품 영역 (직접 지정)]을 고르면 그릴 수 있습니다.")
         elif self.canvas.region_draw:
             what = "부품 영역" if self.canvas.region_draw == "outer" else "제외 영역"
             self.region_info.setText(
@@ -1290,8 +1254,8 @@ class LineEditorPage(QWidget):
                 " 흰 네모를 끌면 꼭짓점 이동 · 제외 영역을 클릭하면 선택"
             )
         self.hole_remove.setVisible(region is not None and self.canvas.hole_sel is not None)
-        shown = ALIGN_COMMON + ALIGN_MORE + (ALIGN_REGION if region is not None else ALIGN_RIM)
-        what = "크기 기준 · 놓은 자리 보정" + ("" if region is not None else " · 부품 테두리 방식 값")
+        shown = ALIGN_COMMON + ALIGN_MORE + ALIGN_REGION
+        what = "크기 기준 · 놓은 자리 보정"
         self.more_button.setText(("▾ 고급 (" if self.more_button.isChecked() else "▸ 고급 (") + what + ")")
         for key, widgets in self.align_rows.items():
             for w in widgets:
@@ -1315,6 +1279,8 @@ class LineEditorPage(QWidget):
                 self._clear_try()
         self.canvas.region_mode = on
         self.canvas.hole_sel = None
+        if on and self.draft is not None and self.align_node and self.draft.region_of(self.align_node) is None:
+            self._start_region()  # 영역 없는 (옛) 레시피: 테두리로 채움, 못 찾으면 바로 그리기
         self._show_align()
         self.canvas.update()
 
@@ -1358,20 +1324,15 @@ class LineEditorPage(QWidget):
             holes = (tuple((round(float(x), 1), round(float(y), 1)) for x, y in inner),)
         return PartRegion(tuple((round(float(x), 1), round(float(y), 1)) for x, y in outer), holes)
 
-    def _align_mode_picked(self, index: int) -> None:
+    def _start_region(self) -> None:
         if self.draft is None or not self.align_node:
             return
-        if index == 0:
-            self.canvas.start_region_draw("")
-            self.draft.set_region(self.align_node, None, "위치 맞추기: 부품 테두리")
-        elif self.draft.region_of(self.align_node) is None:
-            region = self._rim_region()
-            if region is None:  # 테두리를 못 찾음 → 바로 직접 그리기
-                self._refresh()
-                self.redraw_button.setChecked(True)
-                popup.notice(self, "부품 영역", "부품 테두리를 찾지 못했습니다. 기준 이미지에 영역을 직접 그리세요.")
-                return
-            self.draft.set_region(self.align_node, region, "위치 맞추기: 부품 영역")
+        region = self._rim_region()
+        if region is None:
+            self.redraw_button.setChecked(True)
+            popup.notice(self, "부품 영역", "부품 테두리를 찾지 못했습니다. 기준 이미지에 영역을 직접 그리세요.")
+            return
+        self.draft.set_region(self.align_node, region, "부품 영역: 테두리로 채우기")
         if self.clear_button.isEnabled():
             self._clear_try()
         self._refresh()
