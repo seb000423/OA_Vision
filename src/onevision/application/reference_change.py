@@ -28,6 +28,7 @@ import numpy.typing as npt
 
 from onevision.application.manual import ManualInspection
 from onevision.domain.errors import DomainError, ErrorCode
+from onevision.domain.geometry import PartRegion
 from onevision.engine.recipe import Registry
 from onevision.storage.recipe_file import dumps, load_recipe, next_revision
 
@@ -102,6 +103,15 @@ def _step(data: dict[str, Any], tool: str) -> dict[str, Any]:
         if step.get("tool_type_id") == tool:
             return dict(step)
     raise DomainError(ErrorCode.INVALID_CONFIG, f"레시피에 {tool} 단계가 없음")
+
+
+def _region_resource(data: dict[str, Any], align: dict[str, Any]) -> dict[str, Any] | None:
+    """정렬 단계 '부품 영역' 입력에 이어진 자원 (없으면 None)."""
+    source = str(align.get("inputs", {}).get("region", ""))
+    if not source.startswith("resource:"):
+        return None
+    doc = data["resources"].get(source.removeprefix("resource:"))
+    return doc if isinstance(doc, dict) and doc.get("type") == "part_region" else None
 
 
 def _measure(recipe: Path, registry: Registry, root: Path, image_path: Path) -> dict[str, float]:
@@ -186,7 +196,13 @@ def propose(
         )
     align = _step(data, "image_align")
     tool: Any = registry["image_align"]()
-    score, _matrix, _zoom, _sharp, _found, _ref, warp = tool._solve(gray, old_ref, dict(align["config"]))
+    config = {p.key: p.default for p in tool.spec.params} | dict(align["config"])
+    region_doc = _region_resource(data, align)
+    region = None
+    if region_doc is not None:
+        holes = tuple(tuple((float(x), float(y)) for x, y in h) for h in region_doc["holes"])
+        region = PartRegion(tuple((float(x), float(y)) for x, y in region_doc["outer"]), holes)
+    score, _matrix, _zoom, _sharp, _found, _ref, warp = tool._solve(gray, old_ref, config, region)
     warp = np.asarray(warp, np.float64)
     k = math.sqrt(abs(float(np.linalg.det(warp[:, :2]))))
     angle = math.degrees(math.atan2(float(warp[1, 0]), float(warp[0, 0])))
@@ -204,6 +220,10 @@ def propose(
         zone["width"] = round(float(zone["width"]) * k, 1)
         zone["height"] = round(float(zone["height"]) * k, 1)
         zone["angle_deg"] = round(float(zone.get("angle_deg", 0.0)) + angle, 2)
+    new_region = _region_resource(new, _step(new, "image_align"))
+    if new_region is not None:  # 부품 영역도 라인처럼 새 기준 자리로 옮김
+        new_region["outer"] = [list(_warp_point(warp, x, y)) for x, y in new_region["outer"]]
+        new_region["holes"] = [[list(_warp_point(warp, x, y)) for x, y in h] for h in new_region["holes"]]
     proposal = Proposal(
         program,
         recipe_path,

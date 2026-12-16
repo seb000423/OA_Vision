@@ -34,6 +34,7 @@ from PySide6.QtGui import (
     QKeySequence,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPaintEvent,
     QPen,
     QPixmap,
@@ -71,12 +72,13 @@ from onevision.domain.context import ExecutionContext
 from onevision.domain.errors import DomainError
 from onevision.domain.event import EventKind
 from onevision.domain.frame import FrameRef
-from onevision.domain.geometry import BeadPath, PathSegment, RectROI, line_groups, line_names
+from onevision.domain.geometry import BeadPath, PartRegion, PathSegment, RectROI, line_groups, line_names
 from onevision.domain.status import Judgment
 from onevision.engine.recipe import Registry
 from onevision.engine.runner import Engine
 from onevision.storage.recipe_file import ImageRef, load_recipe
 from onevision.tools.coverage import line_pixels, measure_baseline
+from onevision.tools.locate import find_rim_outline
 from onevision.ui import path_math, popup, theme
 from onevision.ui.password import Guard, LockButton
 from onevision.ui.run_page import card
@@ -94,6 +96,22 @@ from onevision.ui.widgets import (
 )
 
 COVER_TOOL = "coverage"
+ALIGN_TOOL = "image_align"
+# 위치 맞추기 탭 (12/16 사용자): 정렬 설정 값. 맞추는 방법에 따라 쓰는 값만 보임 (키는 image_align 설정)
+ALIGN_COMMON = ("min_score", "match_scale", "scale_change_max", "scale_nominal", "place_comp_x", "place_comp_y")
+ALIGN_RIM = (
+    "edge_strength",
+    "max_angle",
+    "border_width",
+    "rim_outline",
+    "rim_first",
+    "wide_search",
+    "fine_half",
+    "skip_fine_score",
+    "outline_ng",
+)
+ALIGN_REGION = ("region_turn",)
+RIM_INSET = 90  # [테두리로 채우기]: 테두리 안쪽 이 폭(px)만 남기고 가운데는 제외 (면마다 다른 안쪽 무늬)
 LIMITS = (
     ("line_ok_min", "최소 도포율 (%)"),
     ("line_drop_max", "기준 대비 허용 감소 (%p)"),
@@ -131,6 +149,7 @@ STEP_NAMES = {
 GRAB_PX = 9  # 손잡이를 잡는 거리 (화면 px)
 ZONE_ROLE = int(Qt.ItemDataRole.UserRole) + 1  # 목록 줄이 금지 영역이면 번호
 ZONE_COLOR = "#ef4444"  # 금지 영역 (빨강)
+REGION_COLOR = "#f5a524"  # 부품 영역 (주황)
 EDITOR_HELP = [  # 12/15 사용자: 화면 아래 안내 줄 → [도움말]
     ("클릭", "라인·금지 영역 고르기 (라인을 누르면 그 묶음 전체)"),
     ("■ 끌기", "변·모서리 늘이기 (반대쪽은 고정)"),
@@ -157,6 +176,9 @@ class LineCanvas(QWidget):
     zone_picked = Signal(int)  # 누른 금지 영역 번호
     zone_edited = Signal(int, object)  # 금지 영역 끌기를 끝냄 (번호, RectROI)
     zone_drawn = Signal(object)  # 새 금지 영역 (RectROI)
+    region_edited = Signal(object)  # 부품 영역 꼭짓점을 끌어 고침 (PartRegion)
+    region_drawn = Signal(str, object)  # 새로 그린 다각형 ("outer" | "hole", 점 목록)
+    hole_picked = Signal(int)  # 누른 제외 영역 번호 (-1 = 없음)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -180,6 +202,15 @@ class LineCanvas(QWidget):
         self._preview: PathSegment | None = None
         self._mouse = QPointF()
         self._auto_fit = True  # 확대·이동 전까지는 창 크기에 맞춤
+        # 위치 맞추기 탭 (12/16): 부품 영역만 보이고 고침. 점을 하나씩 찍어 다각형으로 그림
+        self.region: PartRegion | None = None
+        self.region_mode = False
+        self.show_region = True  # 시험 검사 결과를 보일 때는 영역을 겹쳐 그리지 않음
+        self.region_draw = ""  # 그리는 중: "" | outer | hole
+        self.hole_sel: int | None = None
+        self._points: list[tuple[float, float]] = []
+        self._vertex: tuple[int, int] | None = None  # 끄는 꼭짓점 (-1 = 바깥, 0.. = 제외 영역, 점 번호)
+        self._region_preview: PartRegion | None = None
 
     def set_image(self, image: npt.NDArray[np.uint8] | None, fit: bool = False) -> None:
         self.pixmap = QPixmap.fromImage(to_qimage(image)) if image is not None else None
@@ -260,6 +291,9 @@ class LineCanvas(QWidget):
         p.drawPixmap(target, self.pixmap, QRectF(self.pixmap.rect()))
         if self.overlay is not None:
             p.drawPixmap(target, self.overlay, QRectF(self.overlay.rect()))
+        if self.region_mode:
+            self._paint_region(p)
+            return
         path = self._shown_path()
         if self.show_lines and path is not None:
             names = line_names(path.segments)
@@ -376,6 +410,140 @@ class LineCanvas(QWidget):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawArc(QRectF(knob.x() - 4, knob.y() - 4, 8, 8), 30 * 16, 270 * 16)
 
+    # ── 부품 영역 (위치 맞추기 탭) ──
+    def _paint_region(self, p: QPainter) -> None:
+        """부품 영역 = 주황 테두리 + 옅은 채움, 제외 영역 = 빨간 점선 + 빗금. 꼭짓점 = 흰 네모."""
+        region = (self._region_preview or self.region) if self.show_region else None
+        if self.path is not None and self.show_lines and self.show_region:  # 라인은 흐리게 (자리 참고용)
+            for seg in self.path.segments:
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(47, 191, 113, 110), 1))
+                p.drawPolygon(QPolygonF([self.to_screen(x, y) for x, y in seg.corners()]))
+        if region is not None:
+            area = QPainterPath()
+            area.setFillRule(Qt.FillRule.OddEvenFill)
+            area.addPolygon(QPolygonF([self.to_screen(x, y) for x, y in region.outer]))
+            area.closeSubpath()
+            for hole in region.holes:
+                area.addPolygon(QPolygonF([self.to_screen(x, y) for x, y in hole]))
+                area.closeSubpath()
+            fill = QColor(REGION_COLOR)
+            fill.setAlpha(55)
+            p.fillPath(area, fill)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(REGION_COLOR), 2.5))
+            p.drawPolygon(QPolygonF([self.to_screen(x, y) for x, y in region.outer]))
+            for k, hole in enumerate(region.holes):
+                poly = QPolygonF([self.to_screen(x, y) for x, y in hole])
+                chosen = k == self.hole_sel
+                color = QColor("#f59e0b" if chosen else ZONE_COLOR)
+                hatch = QColor(color)
+                hatch.setAlpha(120)
+                p.setBrush(QBrush(hatch, Qt.BrushStyle.BDiagPattern))
+                p.setPen(QPen(color, 2.5 if chosen else 1.8, Qt.PenStyle.DashLine))
+                p.drawPolygon(poly)
+                mid = poly.boundingRect().center()
+                p.setPen(QColor("white"))
+                p.setFont(theme.font(12, bold=True))
+                p.drawText(QRectF(mid.x() - 50, mid.y() - 10, 100, 20), Qt.AlignmentFlag.AlignCenter, f"제외{k + 1}")
+            if not self.region_draw:
+                p.setBrush(QColor("white"))
+                p.setPen(QPen(QColor(REGION_COLOR), 1.5))
+                for poly_points in (region.outer, *region.holes):
+                    for x, y in poly_points:
+                        h = self.to_screen(x, y)
+                        p.drawRect(QRectF(h.x() - 5, h.y() - 5, 10, 10))
+        if self.region_draw:
+            color = QColor(REGION_COLOR if self.region_draw == "outer" else ZONE_COLOR)
+            points = [self.to_screen(x, y) for x, y in self._points] + [self._mouse]
+            p.setPen(QPen(color, 2, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPolyline(QPolygonF(points))
+            p.setBrush(QColor("white"))
+            p.setPen(QPen(color, 1.5))
+            for k, pt in enumerate(points[:-1]):
+                r = 7 if k == 0 else 5  # 첫 점은 크게 (누르면 닫힘)
+                p.drawEllipse(pt, r, r)
+
+    def _vertex_at(self, x: float, y: float) -> tuple[int, int] | None:
+        region = self.region
+        if region is None:
+            return None
+        tol = GRAB_PX / self.scale
+        best: tuple[float, tuple[int, int]] | None = None
+        for k, poly in enumerate((region.outer, *region.holes)):
+            for i, (vx, vy) in enumerate(poly):
+                d = math.hypot(x - vx, y - vy)
+                if d <= tol and (best is None or d < best[0]):
+                    best = (d, (k - 1, i))
+        return best[1] if best is not None else None
+
+    def _hole_at(self, x: float, y: float) -> int | None:
+        if self.region is None:
+            return None
+        for k, hole in enumerate(self.region.holes):
+            poly = np.array(hole, np.float32)
+            if cv2.pointPolygonTest(poly, (float(x), float(y)), False) >= 0:
+                return k
+        return None
+
+    def start_region_draw(self, kind: str) -> None:
+        self.region_draw = kind
+        self._points = []
+        self.setCursor(Qt.CursorShape.CrossCursor if kind else Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def _finish_region_draw(self) -> None:
+        kind, points = self.region_draw, list(self._points)
+        self.start_region_draw("")
+        if len(points) >= 3:
+            self.region_drawn.emit(kind, points)
+
+    def _region_press(self, x: float, y: float) -> bool:
+        """위치 맞추기 탭에서 왼쪽 누름. 처리했으면 True (아니면 화면 이동)."""
+        if self.region_draw:
+            if len(self._points) >= 3:
+                fx, fy = self._points[0]
+                if math.hypot(x - fx, y - fy) <= GRAB_PX * 1.5 / self.scale:
+                    self._finish_region_draw()
+                    return True
+            self._points.append((round(x, 1), round(y, 1)))
+            self.update()
+            return True
+        vertex = self._vertex_at(x, y)
+        if vertex is not None:
+            self._vertex = vertex
+            self._region_preview = None
+            return True
+        hole = self._hole_at(x, y)
+        self.hole_sel = hole
+        self.hole_picked.emit(-1 if hole is None else hole)
+        self.update()
+        return False
+
+    def _region_drag(self, x: float, y: float) -> None:
+        if self._vertex is None or self.region is None or self.pixmap is None:
+            return
+        k, i = self._vertex
+        x = min(max(x, 0.0), float(self.pixmap.width()))
+        y = min(max(y, 0.0), float(self.pixmap.height()))
+        polys = [list(self.region.outer), *(list(h) for h in self.region.holes)]
+        polys[k + 1][i] = (round(x, 1), round(y, 1))
+        self._region_preview = PartRegion(tuple(polys[0]), tuple(tuple(h) for h in polys[1:]))
+        self.update()
+
+    def _region_release(self) -> None:
+        preview, self._region_preview, self._vertex = self._region_preview, None, None
+        if preview is not None and preview != self.region:
+            self.region_edited.emit(preview)
+        self.update()
+
+    def mouseDoubleClickEvent(self, e: QMouseEvent) -> None:
+        if self.region_mode and self.region_draw and len(self._points) >= 3:
+            self._finish_region_draw()
+            return
+        super().mouseDoubleClickEvent(e)
+
     # ── 마우스 ──
     def _grip_at(self, x: float, y: float) -> path_math.Grip | None:
         whole = self.unit()
@@ -394,6 +562,13 @@ class LineCanvas(QWidget):
     def mousePressEvent(self, e: QMouseEvent) -> None:
         self.setFocus()
         pos = e.position()
+        if e.button() == Qt.MouseButton.RightButton and self.region_mode and self.region_draw:
+            if self._points:
+                self._points.pop()  # 오른쪽 버튼 = 마지막 점 취소
+            else:
+                self.start_region_draw("")
+            self.update()
+            return
         if e.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
             if self.draw_mode and self._start is not None:
                 self._start = None  # 그리던 것 취소
@@ -404,6 +579,10 @@ class LineCanvas(QWidget):
         if e.button() != Qt.MouseButton.LeftButton or self.pixmap is None:
             return
         x, y = self.to_image(pos)
+        if self.region_mode:
+            if not self._region_press(x, y):
+                self._pan = (pos, QPointF(self.offset))
+            return
         if self.draw_mode:  # 누른 채 끌어서 직사각형
             self._start = (round(x), round(y))
             self._mouse = pos
@@ -438,6 +617,18 @@ class LineCanvas(QWidget):
             self._clamp_view()
             self.update()
             return
+        if self.region_mode:
+            x, y = self.to_image(pos)
+            if self._vertex is not None:
+                self._region_drag(x, y)
+                return
+            if self.region_draw:
+                self.update()
+                return
+            self.setCursor(
+                Qt.CursorShape.CrossCursor if self._vertex_at(x, y) is not None else Qt.CursorShape.ArrowCursor
+            )
+            return
         if self._drag is not None:
             grip, whole, x0, y0 = self._drag
             x, y = self.to_image(pos)
@@ -466,6 +657,10 @@ class LineCanvas(QWidget):
 
     def mouseReleaseEvent(self, e: QMouseEvent) -> None:
         self._pan = None
+        if self.region_mode:
+            if self._vertex is not None:
+                self._region_release()
+            return
         if self.draw_mode and self._start is not None and e.button() == Qt.MouseButton.LeftButton:
             x, y = self.to_image(e.position())
             start, self._start = self._start, None
@@ -513,6 +708,17 @@ class LineCanvas(QWidget):
             Qt.Key.Key_Down: (0, step),
         }
         key = Qt.Key(e.key())
+        if self.region_mode:
+            if key == Qt.Key.Key_Escape and self.region_draw:
+                self.start_region_draw("")
+            elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.region_draw and len(self._points) >= 3:
+                self._finish_region_draw()
+            elif key == Qt.Key.Key_Backspace and self._points:
+                self._points.pop()
+                self.update()
+            else:
+                super().keyPressEvent(e)
+            return
         whole = self.unit()
         if key in moves and whole is not None:
             dx, dy = moves[key]
@@ -639,6 +845,7 @@ class LineEditorPage(QWidget):
         self.number = 0
         self.data_root: Path | None = None
         self.node = ""
+        self.align_node = ""
         self.reference: npt.NDArray[np.uint8] | None = None
         root = QHBoxLayout(self)
         root.setContentsMargins(16, 12, 16, 12)
@@ -697,13 +904,16 @@ class LineEditorPage(QWidget):
         self.canvas.zone_picked.connect(self._zone_picked)
         self.canvas.zone_edited.connect(self._zone_edited)
         self.canvas.zone_drawn.connect(self._zone_drawn)
+        self.canvas.region_drawn.connect(self._region_drawn)
+        self.canvas.region_edited.connect(self._region_edited)
+        self.canvas.hole_picked.connect(self._hole_picked)
         left_layout.addWidget(self.canvas, 1)
         root.addWidget(left, 3)
         side, side_layout = card("")
         # 12/15 사용자: 오른쪽 위 탭 [라인·금지 영역] [판정 설정]. 시험 검사·저장은 두 탭 공통 (아래)
         side_tabs = QHBoxLayout()
         self.side_group = QButtonGroup(self)
-        for i, name in enumerate(("라인·금지 영역", "판정 설정")):
+        for i, name in enumerate(("라인·금지 영역", "판정 설정", "위치 맞추기")):
             button = QPushButton(name)
             button.setObjectName("tab")
             button.setCheckable(True)
@@ -800,8 +1010,13 @@ class LineEditorPage(QWidget):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidget(self._build_settings())
         self.side_stack.addWidget(scroll)
+        align_scroll = QScrollArea()  # 12/16 사용자: 위치 맞추기(정렬) 값도 화면에서 바꿀 수 있게
+        align_scroll.setWidgetResizable(True)
+        align_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        align_scroll.setWidget(self._build_align())
+        self.side_stack.addWidget(align_scroll)
         side_layout.addWidget(self.side_stack, 1)
-        self.side_group.idClicked.connect(self.side_stack.setCurrentIndex)
+        self.side_group.idClicked.connect(self._side_picked)
         first = self.side_group.button(0)
         if first is not None:
             first.setChecked(True)
@@ -913,6 +1128,290 @@ class LineEditorPage(QWidget):
             add_row(zone, i, key, name, tip)
         lay.addStretch(1)
         return page
+
+    # ── 위치 맞추기 탭 (12/16) ──
+    def _build_align(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 4, 0, 0)
+        lay.setSpacing(10)
+        how, how_layout = card("")
+        how_layout.addWidget(label("맞추는 방법", "title"))
+        row = QHBoxLayout()
+        self.align_mode = QButtonGroup(self)
+        for i, name in enumerate(("부품 테두리 (자동)", "부품 영역 (직접 지정)")):
+            button = QPushButton(name)
+            button.setCheckable(True)
+            button.setObjectName("tab")
+            button.setStyleSheet(
+                "QPushButton#tab { padding: 5px 12px; }"
+                f" QPushButton#tab:checked {{ background: {theme.TEAL}; color: white; border-color: {theme.TEAL}; }}"
+            )
+            self.align_mode.addButton(button, i)
+            row.addWidget(button)
+        row.addStretch(1)
+        self.align_mode.idClicked.connect(self._align_mode_picked)
+        how_layout.addLayout(row)
+        self.align_note = label("", "muted")
+        self.align_note.setWordWrap(True)
+        how_layout.addWidget(self.align_note)
+        lay.addWidget(how)
+        region, region_layout = card("")
+        self.region_card = region
+        region_layout.addWidget(label("부품 영역", "title"))
+        buttons = QGridLayout()
+        fill = QPushButton("테두리로 채우기")
+        fill.setToolTip(f"기준 이미지의 부품 테두리를 찾아 영역으로 넣고, 안쪽 {RIM_INSET} px 밖 가운데는 제외합니다")
+        fill.clicked.connect(self._region_from_rim)
+        self.redraw_button = QPushButton("영역 다시 그리기")
+        self.redraw_button.setCheckable(True)
+        self.redraw_button.toggled.connect(lambda on: self._region_draw(on, "outer"))
+        self.hole_button = QPushButton("제외 영역 추가")
+        self.hole_button.setObjectName("add")
+        self.hole_button.setIcon(plus_icon(ZONE_COLOR))
+        self.hole_button.setIconSize(QSize(18, 18))
+        self.hole_button.setCheckable(True)
+        self.hole_button.toggled.connect(lambda on: self._region_draw(on, "hole"))
+        self.hole_remove = QPushButton("제외 영역 삭제")
+        self.hole_remove.setObjectName("danger")
+        self.hole_remove.clicked.connect(self._remove_hole)
+        buttons.addWidget(fill, 0, 0)
+        buttons.addWidget(self.redraw_button, 0, 1)
+        buttons.addWidget(self.hole_button, 1, 0)
+        buttons.addWidget(self.hole_remove, 1, 1)
+        region_layout.addLayout(buttons)
+        self.region_info = label("", "muted")
+        self.region_info.setWordWrap(True)
+        region_layout.addWidget(self.region_info)
+        lay.addWidget(region)
+        values, values_layout = card("")
+        values_layout.addWidget(label("위치 맞추기 설정", "title"))
+        grid = QGridLayout()
+        grid.setColumnStretch(1, 1)
+        values_layout.addLayout(grid)
+        self.align_edits: dict[str, QLineEdit] = {}
+        self.align_checks: dict[str, QCheckBox] = {}
+        self.align_rows: dict[str, tuple[QWidget, ...]] = {}
+        try:
+            specs = {p.key: p for p in spec_of(self.registry, ALIGN_TOOL).params}
+        except DomainError:
+            specs = {}
+        for r, key in enumerate(k for k in ALIGN_COMMON + ALIGN_REGION + ALIGN_RIM if k in specs):
+            spec = specs[key]
+            tip = spec.help
+            if spec.kind is bool:
+                check = QCheckBox(spec.label)
+                check.setToolTip(tip)
+                check.clicked.connect(lambda on, key=key: self._align_edited(key, on))
+                grid.addWidget(check, r, 0, 1, 2)
+                self.align_checks[key] = check
+                self.align_rows[key] = (check,)
+                continue
+            unit = {"deg": " (°)", "px": " (px)"}.get(str(getattr(spec.unit, "value", "")), "")
+            title = label(spec.label + ("" if "(" in spec.label else unit), "muted")
+            title.setToolTip(tip)
+            edit = QLineEdit()
+            edit.setToolTip(tip)
+            edit.setPlaceholderText(f"{spec.minimum:g} ~ {spec.maximum:g}" if spec.minimum is not None else "")
+            edit.editingFinished.connect(lambda key=key: self._align_edited(key, None))
+            grid.addWidget(title, r, 0)
+            grid.addWidget(edit, r, 1)
+            self.align_edits[key] = edit
+            self.align_rows[key] = (title, edit)
+        values_layout.addWidget(label("항목에 마우스를 올리면 설명이 나옵니다", "muted"))
+        lay.addWidget(values)
+        lay.addStretch(1)
+        return page
+
+    def _align_config(self) -> dict[str, Any]:
+        if self.draft is None or not self.align_node:
+            return {}
+        step = next(s for s in self.draft.current.steps if s.node_id == self.align_node)
+        specs = {p.key: p.default for p in spec_of(self.registry, ALIGN_TOOL).params}
+        return specs | dict(step.config)
+
+    def _show_align(self) -> None:
+        if self.draft is None:
+            return
+        button = self.side_group.button(2)
+        if button is not None:
+            button.setEnabled(bool(self.align_node))
+        if not self.align_node:
+            return
+        c = self._align_config()
+        region = self.draft.region_of(self.align_node)
+        mode = self.align_mode.button(1 if region is not None else 0)
+        if mode is not None:
+            mode.setChecked(True)
+        if region is None:
+            self.align_note.setText(
+                "부품의 밝은 테두리(윤곽)를 자동으로 찾아 기준 이미지에 맞춥니다. 테두리가 없거나 다른 모양의 부품은"
+                " [부품 영역]으로 바꾸세요."
+            )
+        else:
+            self.align_note.setText(
+                "그린 영역 안만 기준 이미지와 비교해 맞춥니다. 바로 전 검사 자리에서 출발하고, 맞지 않으면 넓게"
+                " 다시 찾습니다. 지그·배경처럼 부품과 같이 움직이지 않는 곳은 영역에서 빼세요."
+            )
+        self.region_card.setVisible(region is not None or bool(self.canvas.region_draw))
+        if region is None:
+            self.region_info.setText("[부품 영역 (직접 지정)]을 고르면 그릴 수 있습니다.")
+        elif self.canvas.region_draw:
+            what = "부품 영역" if self.canvas.region_draw == "outer" else "제외 영역"
+            self.region_info.setText(
+                f"{what} 그리기: 꼭짓점을 차례로 클릭 · 첫 점 클릭(또는 더블클릭·Enter) = 완료 ·"
+                " 오른쪽 클릭 = 한 점 취소 · Esc = 취소"
+            )
+        else:
+            self.region_info.setText(
+                f"꼭짓점 {len(region.outer)}개 · 제외 영역 {len(region.holes)}개."
+                " 흰 네모를 끌면 꼭짓점 이동 · 제외 영역을 클릭하면 선택"
+            )
+        self.hole_remove.setVisible(region is not None and self.canvas.hole_sel is not None)
+        shown = ALIGN_COMMON + (ALIGN_REGION if region is not None else ALIGN_RIM)
+        for key, widgets in self.align_rows.items():
+            for w in widgets:
+                w.setVisible(key in shown)
+        for key, edit in self.align_edits.items():
+            if not edit.hasFocus():
+                edit.setText(f"{c.get(key):g}")
+        for key, check in self.align_checks.items():
+            check.setChecked(bool(c.get(key)))
+
+    def _side_picked(self, index: int) -> None:
+        self.side_stack.setCurrentIndex(index)
+        on = index == 2
+        if not on:
+            self.redraw_button.setChecked(False)
+            self.hole_button.setChecked(False)
+        if on:
+            self.new_button.setChecked(False)
+            self.zone_button.setChecked(False)
+            if self._showing_try:
+                self._clear_try()
+        self.canvas.region_mode = on
+        self.canvas.hole_sel = None
+        self._show_align()
+        self.canvas.update()
+
+    def _align_edited(self, key: str, on: bool | None) -> None:
+        if self.draft is None or not self.align_node:
+            return
+        spec = next(p for p in spec_of(self.registry, ALIGN_TOOL).params if p.key == key)
+        old = self._align_config().get(key)
+        try:
+            if on is not None:
+                value: object = on
+            else:
+                text = self.align_edits[key].text().strip()
+                value = int(float(text)) if spec.kind is int else float(text)
+            changed = self.draft.set_params(self.align_node, {spec: value}, f"{spec.label} 변경")
+        except (ValueError, DomainError) as e:
+            popup.notice(self, "위치 맞추기", f"입력값을 확인하세요.\n{e}")
+            self._show_align()
+            return
+        if changed:
+            self.events.add(EventKind.SETTING, "검사 설정", f"레시피 편집: {spec.label} {old} → {value}", "")
+            if self.clear_button.isEnabled():
+                self._clear_try()
+        self._refresh()
+
+    def _rim_region(self) -> PartRegion | None:
+        """기준 이미지의 부품 테두리 → 바깥 사각형 + 안쪽 RIM_INSET 밖 가운데 제외."""
+        if self.reference is None:
+            return None
+        gray = np.asarray(
+            self.reference if self.reference.ndim == 2 else cv2.cvtColor(self.reference, cv2.COLOR_BGR2GRAY), np.uint8
+        )
+        found = find_rim_outline(gray, float(self._align_config().get("edge_strength", 120.0)))
+        if found is None:
+            return None
+        cx, cy, w, h, a = found[1]
+        outer = cv2.boxPoints(((cx, cy), (w, h), a))
+        holes: tuple[tuple[tuple[float, float], ...], ...] = ()
+        if w > 3 * RIM_INSET and h > 3 * RIM_INSET:
+            inner = cv2.boxPoints(((cx, cy), (w - 2 * RIM_INSET, h - 2 * RIM_INSET), a))
+            holes = (tuple((round(float(x), 1), round(float(y), 1)) for x, y in inner),)
+        return PartRegion(tuple((round(float(x), 1), round(float(y), 1)) for x, y in outer), holes)
+
+    def _align_mode_picked(self, index: int) -> None:
+        if self.draft is None or not self.align_node:
+            return
+        if index == 0:
+            self.canvas.start_region_draw("")
+            self.draft.set_region(self.align_node, None, "위치 맞추기: 부품 테두리")
+        elif self.draft.region_of(self.align_node) is None:
+            region = self._rim_region()
+            if region is None:  # 테두리를 못 찾음 → 바로 직접 그리기
+                self._refresh()
+                self.redraw_button.setChecked(True)
+                popup.notice(self, "부품 영역", "부품 테두리를 찾지 못했습니다. 기준 이미지에 영역을 직접 그리세요.")
+                return
+            self.draft.set_region(self.align_node, region, "위치 맞추기: 부품 영역")
+        if self.clear_button.isEnabled():
+            self._clear_try()
+        self._refresh()
+
+    def _region_from_rim(self) -> None:
+        if self.draft is None or not self.align_node:
+            return
+        region = self._rim_region()
+        if region is None:
+            popup.notice(self, "부품 영역", "부품 테두리를 찾지 못했습니다. [영역 다시 그리기]로 직접 그리세요.")
+            return
+        self.draft.set_region(self.align_node, region, "부품 영역: 테두리로 채우기")
+        self._refresh()
+
+    def _region_draw(self, on: bool, kind: str) -> None:
+        other = self.hole_button if kind == "outer" else self.redraw_button
+        if on:
+            other.setChecked(False)
+            self.canvas.start_region_draw(kind)
+        elif self.canvas.region_draw == kind:
+            self.canvas.start_region_draw("")
+        self._show_align()
+
+    def _region_drawn(self, kind: str, points: object) -> None:
+        if self.draft is None or not self.align_node or not isinstance(points, list):
+            return
+        old = self.draft.region_of(self.align_node)
+        polygon = tuple((float(x), float(y)) for x, y in points)
+        try:
+            if kind == "outer":
+                region = PartRegion(polygon, old.holes if old is not None else ())
+            elif old is not None:
+                region = PartRegion(old.outer, (*old.holes, polygon))
+            else:
+                return
+        except DomainError as e:
+            popup.notice(self, "부품 영역", f"영역을 만들 수 없습니다.\n{e}")
+            return
+        label_text = "부품 영역 다시 그리기" if kind == "outer" else "제외 영역 추가"
+        self.draft.set_region(self.align_node, region, label_text)
+        self.redraw_button.setChecked(False)
+        self.hole_button.setChecked(False)
+        self._refresh()
+
+    def _region_edited(self, region: object) -> None:
+        if self.draft is None or not self.align_node or not isinstance(region, PartRegion):
+            return
+        self.draft.set_region(self.align_node, region, "부품 영역 꼭짓점 이동")
+        self._refresh()
+
+    def _hole_picked(self, _k: int) -> None:
+        self._show_align()
+
+    def _remove_hole(self) -> None:
+        k = self.canvas.hole_sel
+        if self.draft is None or not self.align_node or k is None:
+            return
+        old = self.draft.region_of(self.align_node)
+        if old is None or k >= len(old.holes):
+            return
+        region = PartRegion(old.outer, old.holes[:k] + old.holes[k + 1 :])
+        self.canvas.hole_sel = None
+        self.draft.set_region(self.align_node, region, f"제외{k + 1} 삭제")
+        self._refresh()
 
     def _config(self) -> dict[str, Any]:
         if self.draft is None:
@@ -1139,6 +1638,7 @@ class LineEditorPage(QWidget):
             popup.notice(self, "라인 편집", f"레시피를 열 수 없습니다.\n{e}")
             return False
         node = next((s.node_id for s in recipe.steps if s.tool_type_id == COVER_TOOL), "")
+        self.align_node = next((s.node_id for s in recipe.steps if s.tool_type_id == ALIGN_TOOL), "")
         if not node:
             popup.notice(self, "라인 편집", "이 레시피에는 도포율 검사 단계가 없습니다.")
             return False
@@ -1213,6 +1713,7 @@ class LineEditorPage(QWidget):
             return
         path = self.path
         self.canvas.path = path
+        self.canvas.region = draft.region_of(self.align_node) if self.align_node else None
         if path is not None and self.canvas.sel is not None and self.canvas.sel[1] > len(path.segments):
             self.canvas.sel = None
         if self.canvas.zone_sel is not None and (path is None or self.canvas.zone_sel >= len(path.keep_out)):
@@ -1262,6 +1763,7 @@ class LineEditorPage(QWidget):
         self._filling = False
         self._show_limits()
         self._show_settings()
+        self._show_align()
         self.undo_button.setEnabled(draft.can_undo)
         self.redo_button.setEnabled(draft.can_redo)
         self.save_button.setEnabled(draft.modified)
@@ -1326,6 +1828,7 @@ class LineEditorPage(QWidget):
 
     def _show_reference(self) -> None:
         self._showing_try = False
+        self.canvas.show_region = True
         self.canvas.set_image(self.reference)
         self.canvas.show_lines = self.show_lines.isChecked()
         self.canvas.show_zones = self.show_zones.isChecked()
@@ -1559,8 +2062,10 @@ class LineEditorPage(QWidget):
         except Exception as e:  # noqa: BLE001  미리 검사 실패는 창으로만 (편집은 그대로)
             popup.notice(self, "미리 검사", f"검사에 실패했습니다.\n{e}")
             return
-        view = run.outputs.get(f"{self.node}.view")
+        on_align = self.side_stack.currentIndex() == 2 and bool(self.align_node)
+        view = run.outputs.get(f"{self.align_node if on_align else self.node}.view")
         if isinstance(view, np.ndarray):
+            self.canvas.show_region = False
             self.canvas.set_image(np.asarray(view, np.uint8))
             self.canvas.show_lines = False  # 결과 그림에 라인이 이미 그려져 있음
             self.canvas.show_zones = False
@@ -1574,6 +2079,15 @@ class LineEditorPage(QWidget):
         text = f"{where} · 최저 도포율 {summary.cover} · 최대 끊김 {summary.gap} · NG 위치 {summary.ng_area}"
         if notes:
             text += "\n" + " / ".join(notes)
+        align = next((t for t in result.tool_results if t.tool_id == self.align_node), None)
+        if align is not None:  # 12/16: 위치 맞추기 결과 (점수·이동·회전·크기·걸린 시간)
+            got = {m.item_id: m.value for m in align.measurements}
+            text += (
+                f"\n위치 맞추기 · 점수 {got.get('score', 0.0):.2f} · 이동 {got.get('shift_x', 0.0):+.1f},"
+                f" {got.get('shift_y', 0.0):+.1f} px · 회전 {got.get('angle', 0.0):+.2f}°"
+                + (f" · 크기 {got['scale']:.3f}" if "scale" in got else "")
+                + f" · {align.duration_s * 1000:.0f} ms"
+            )
         self.result_text.setText(text + "\n([초기화]를 누르면 편집 화면으로 돌아갑니다)")
         self.clear_button.setEnabled(True)
         self.result_text.setStyleSheet(f"color: {theme.NG if result.judgment is not Judgment.OK else theme.MUTED};")

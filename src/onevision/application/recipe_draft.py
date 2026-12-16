@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from onevision.domain.errors import DomainError, ErrorCode
-from onevision.domain.geometry import BeadPath, RectROI
+from onevision.domain.geometry import BeadPath, PartRegion, RectROI
 from onevision.domain.tool import ParamSpec, PortType, ToolSpec
 from onevision.engine.recipe import FRAME, RESOURCE, Registry, Step
 from onevision.storage.ai_model_file import ModelRef
@@ -374,6 +374,38 @@ class RecipeDraft:
         recipe = replace(self.current, resources=resources, steps=(*steps[:index], changed, *steps[index + 1 :]))
         self._push(recipe, Change(node_id, None, label, step.inputs.get(port), RESOURCE + name, True))
         return name
+
+    def region_of(self, node_id: str, port: str = "region") -> PartRegion | None:
+        """정렬 단계 '부품 영역' 입력에 이어진 부품 영역 (없으면 None = 부품 테두리로 맞춤)."""
+        step = self.current.steps[self._index(node_id)]
+        resource = self.current.resources.get(step.inputs.get(port, "").removeprefix(RESOURCE))
+        return resource if isinstance(resource, PartRegion) else None
+
+    def set_region(self, node_id: str, region: PartRegion | None, label: str, port: str = "region") -> bool:
+        """부품 영역을 넣거나 바꾼다. None이면 입력 연결과 (이 단계만 쓰던) 자원을 지워 부품 테두리 방식으로.
+        되돌리기 한 번에 자원과 연결이 같이 돌아간다. 바뀐 것이 없으면 False."""
+        index = self._index(node_id)
+        step = self.current.steps[index]
+        old = self.region_of(node_id, port)
+        if old == region:
+            return False
+        resources = dict(self.current.resources)
+        inputs = dict(step.inputs)
+        name = self._own_name(node_id, port, PartRegion)
+        if region is None:
+            inputs.pop(port, None)
+            if name is not None:
+                del resources[name]
+        else:
+            if name is None:
+                name = self._free_name(f"{node_id}_{port}", resources)
+            resources[name] = region
+            inputs[port] = RESOURCE + name
+        steps = self.current.steps
+        changed = replace(step, inputs=inputs)
+        recipe = replace(self.current, resources=resources, steps=(*steps[:index], changed, *steps[index + 1 :]))
+        self._push(recipe, Change(node_id, None, label, old, region, True))
+        return True
 
     def _own_name(self, node_id: str, port: str, kind: type) -> str | None:
         """이 입력이 이 단계만 쓰는 kind 자원에 이어져 있으면 그 이름, 아니면 None."""
