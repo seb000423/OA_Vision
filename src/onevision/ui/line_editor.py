@@ -98,7 +98,9 @@ from onevision.ui.widgets import (
 COVER_TOOL = "coverage"
 ALIGN_TOOL = "image_align"
 # 위치 맞추기 탭 (12/16 사용자): 정렬 설정 값. 맞추는 방법에 따라 쓰는 값만 보임 (키는 image_align 설정)
-ALIGN_COMMON = ("min_score", "match_scale", "scale_change_max", "scale_nominal", "place_comp_x", "place_comp_y")
+# 12/16 사용자: 범용(부품 영역)이 기본 → 평소 보이는 값은 최소한. 나머지는 접힌 [고급] 칸
+ALIGN_COMMON = ("min_score", "match_scale", "scale_change_max")
+ALIGN_MORE = ("scale_nominal", "place_comp_x", "place_comp_y")
 ALIGN_RIM = (
     "edge_strength",
     "max_angle",
@@ -1186,9 +1188,20 @@ class LineEditorPage(QWidget):
         lay.addWidget(region)
         values, values_layout = card("")
         values_layout.addWidget(label("위치 맞추기 설정", "title"))
-        grid = QGridLayout()
-        grid.setColumnStretch(1, 1)
-        values_layout.addLayout(grid)
+        basic = QGridLayout()
+        basic.setColumnStretch(1, 1)
+        values_layout.addLayout(basic)
+        self.more_button = QPushButton("▸ 고급")
+        self.more_button.setCheckable(True)
+        self.more_button.setStyleSheet("QPushButton { text-align: left; padding: 5px 10px; }")
+        self.more_button.toggled.connect(self._toggle_more)
+        values_layout.addWidget(self.more_button)
+        self.more_box = QWidget()
+        more = QGridLayout(self.more_box)
+        more.setContentsMargins(0, 0, 0, 0)
+        more.setColumnStretch(1, 1)
+        self.more_box.setVisible(False)
+        values_layout.addWidget(self.more_box)
         self.align_edits: dict[str, QLineEdit] = {}
         self.align_checks: dict[str, QCheckBox] = {}
         self.align_rows: dict[str, tuple[QWidget, ...]] = {}
@@ -1196,8 +1209,13 @@ class LineEditorPage(QWidget):
             specs = {p.key: p for p in spec_of(self.registry, ALIGN_TOOL).params}
         except DomainError:
             specs = {}
-        for r, key in enumerate(k for k in ALIGN_COMMON + ALIGN_REGION + ALIGN_RIM if k in specs):
+        rows = {"basic": 0, "more": 0}
+        for key in (k for k in ALIGN_COMMON + ALIGN_REGION + ALIGN_MORE + ALIGN_RIM if k in specs):
             spec = specs[key]
+            where = "basic" if key in ALIGN_COMMON + ALIGN_REGION else "more"
+            grid = basic if where == "basic" else more
+            r = rows[where]
+            rows[where] += 1
             tip = spec.help
             if spec.kind is bool:
                 check = QCheckBox(spec.label)
@@ -1222,6 +1240,10 @@ class LineEditorPage(QWidget):
         lay.addWidget(values)
         lay.addStretch(1)
         return page
+
+    def _toggle_more(self, on: bool) -> None:
+        self.more_box.setVisible(on)
+        self._show_align()
 
     def _align_config(self) -> dict[str, Any]:
         if self.draft is None or not self.align_node:
@@ -1268,7 +1290,9 @@ class LineEditorPage(QWidget):
                 " 흰 네모를 끌면 꼭짓점 이동 · 제외 영역을 클릭하면 선택"
             )
         self.hole_remove.setVisible(region is not None and self.canvas.hole_sel is not None)
-        shown = ALIGN_COMMON + (ALIGN_REGION if region is not None else ALIGN_RIM)
+        shown = ALIGN_COMMON + ALIGN_MORE + (ALIGN_REGION if region is not None else ALIGN_RIM)
+        what = "크기 기준 · 놓은 자리 보정" + ("" if region is not None else " · 부품 테두리 방식 값")
+        self.more_button.setText(("▾ 고급 (" if self.more_button.isChecked() else "▸ 고급 (") + what + ")")
         for key, widgets in self.align_rows.items():
             for w in widgets:
                 w.setVisible(key in shown)
