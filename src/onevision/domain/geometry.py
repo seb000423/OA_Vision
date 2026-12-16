@@ -193,6 +193,35 @@ class BeadPath:
         return inside and all(r.fits_in(image_width, image_height) for r in self.keep_out)
 
 
+@dataclass(frozen=True)
+class PartRegion:
+    """부품 영역 (12/16 사용자): 정렬이 맞출 부품을 기준 영상 위에 사람이 그린 다각형.
+
+    outer = 부품 영역 꼭짓점 (3개 이상), holes = 그 안에서 뺄 제외 영역 다각형 목록 (페이스트·면마다 다른 슬롯 안 등).
+    정렬은 이 영역 안 무늬만 기준 영상과 비교한다 (tools/locate.py 위 설명 15).
+    """
+
+    outer: tuple[tuple[float, float], ...]
+    holes: tuple[tuple[tuple[float, float], ...], ...] = ()
+    frame: CoordinateFrame = IMAGE_FRAME
+
+    def __post_init__(self) -> None:
+        outer = tuple((float(x), float(y)) for x, y in self.outer)
+        holes = tuple(tuple((float(x), float(y)) for x, y in h) for h in self.holes)
+        object.__setattr__(self, "outer", outer)
+        object.__setattr__(self, "holes", holes)
+        for i, poly in enumerate((outer, *holes)):
+            where = "부품 영역" if i == 0 else f"제외 영역 {i}"
+            if len(poly) < 3:
+                raise DomainError(ErrorCode.INVALID_VALUE, f"{where}은 꼭짓점이 3개 이상이어야 함 ({len(poly)}개)")
+            for x, y in poly:
+                require_finite(f"{where} x", x)
+                require_finite(f"{where} y", y)
+
+    def fits_in(self, image_width: int, image_height: int) -> bool:
+        return all(0 <= x <= image_width and 0 <= y <= image_height for x, y in self.outer)
+
+
 GROUP_JOIN_PX = 1.0  # 앞 띠 끝과 다음 띠 시작이 이만큼 안이면 이어진 것
 
 

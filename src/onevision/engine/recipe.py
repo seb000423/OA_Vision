@@ -19,7 +19,7 @@ import numpy as np
 from onevision.domain.ai_model import AnomalyModel
 from onevision.domain.calibration import Calibration
 from onevision.domain.errors import DomainError, ErrorCode
-from onevision.domain.geometry import BeadPath, RectROI
+from onevision.domain.geometry import BeadPath, PartRegion, RectROI
 from onevision.domain.tool import ParamValue, PortType
 from onevision.tools.base import Tool
 
@@ -47,16 +47,17 @@ def _freeze(value: object) -> object:
         copy = np.array(value, copy=True)
         copy.flags.writeable = False
         return copy
-    if isinstance(value, (RectROI, BeadPath, AnomalyModel, Calibration)):
+    if isinstance(value, (RectROI, PartRegion, BeadPath, AnomalyModel, Calibration)):
         return value  # 이미 바꿀 수 없음
     raise DomainError(
-        ErrorCode.INVALID_CONFIG, f"검사 설정 자원은 영상·ROI·도포 경로·AI 모델·보정만 가능 ({type(value).__name__})"
+        ErrorCode.INVALID_CONFIG,
+        f"검사 설정 자원은 영상·ROI·부품 영역·도포 경로·AI 모델·보정만 가능 ({type(value).__name__})",
     )
 
 
 def resource_port_type(value: object) -> PortType:
     """레시피 자원의 입력 형식 (ROI → Region, 도포 경로 → Path, AI 모델 → Model, 그 밖 = 영상)."""
-    if isinstance(value, RectROI):
+    if isinstance(value, RectROI | PartRegion):
         return PortType.REGION
     if isinstance(value, AnomalyModel):
         return PortType.MODEL

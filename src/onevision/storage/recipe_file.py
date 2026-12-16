@@ -26,7 +26,7 @@ from onevision.domain.ai_model import AnomalyModel
 from onevision.domain.calibration import Calibration, Method, PixelScale
 from onevision.domain.errors import DomainError, ErrorCode, NotSupportedError
 from onevision.domain.frame import PixelFormat
-from onevision.domain.geometry import IMAGE_FRAME, BeadPath, PathSegment, RectROI
+from onevision.domain.geometry import IMAGE_FRAME, BeadPath, PartRegion, PathSegment, RectROI
 from onevision.domain.tool import PortType
 from onevision.engine.recipe import Recipe, Registry, Step, compile_recipe, resource_port_type
 from onevision.storage.ai_model_file import ModelRef
@@ -42,11 +42,12 @@ SCHEMA = "onevision.recipe"
 # 7: 도포 경로 띠의 구간별 최소 폭 (11/23). 8: 도포 경로의 도포 금지 영역 (11/23).
 #    예전 파일도 읽음 (그 칸은 그 버전부터만)
 # 9: 도포 경로 띠(라인)별 판정 기준 (12/12, vision_개선). 1~8도 읽음 (라인 기준 칸은 9부터만)
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 CALIBRATION_SINCE = 6
 MIN_WIDTHS_SINCE = 7  # 도포 경로 띠의 구간별 최소 폭 (11/23). 없는 띠는 예전처럼 안 적음
 KEEP_OUT_SINCE = 8  # 도포 경로의 도포 금지 영역 (11/23). 없는 경로는 예전처럼 안 적음
 LINE_CRITERIA_SINCE = 9  # 띠(라인)별 판정 기준 (12/12). 정하지 않은 띠는 예전처럼 안 적음
+PART_REGION_SINCE = 10  # 정렬 부품 영역 (12/16). 없는 레시피는 예전처럼 안 적음
 AI_MODEL_SINCE = 4
 PROGRAM_NO_SINCE = 5
 INFO_FIELDS = {"model": "모델명", "part_number": "품번", "description": "설명", "author": "작성자"}  # 레시피 정보 칸
@@ -93,7 +94,7 @@ class ImageRef:
         return image
 
 
-Resource = RectROI | BeadPath | ImageRef | ModelRef | CalibrationRef
+Resource = RectROI | BeadPath | PartRegion | ImageRef | ModelRef | CalibrationRef
 FILE_REFS = (ImageRef, ModelRef, CalibrationRef)  # 파일에서 읽어 오는 자원 (레시피에는 경로·해시만)
 
 
@@ -150,8 +151,8 @@ class RecipeFile:
             raise _bad(f"버전은 1 이상 정수: {self.revision!r}")
         object.__setattr__(self, "steps", tuple(self.steps))
         for name, r in self.resources.items():
-            if not isinstance(r, (RectROI, BeadPath, *FILE_REFS)):
-                raise _bad(f"자원 {name}: ROI·도포 경로·영상 파일·AI 모델·보정만 가능 ({type(r).__name__})")
+            if not isinstance(r, (RectROI, PartRegion, BeadPath, *FILE_REFS)):
+                raise _bad(f"자원 {name}: ROI·부품 영역·도포 경로·영상 파일·AI 모델·보정만 가능 ({type(r).__name__})")
         object.__setattr__(self, "resources", MappingProxyType(dict(self.resources)))
 
     @property
@@ -175,6 +176,13 @@ def _resource_doc(r: Resource) -> dict[str, object]:
         return {"type": "calibration", "path": r.path, "sha256": r.sha256}
     if r.frame != IMAGE_FRAME:
         raise DomainError(ErrorCode.NOT_SUPPORTED, f"영상 좌표계가 아닌 ROI 저장은 아직 미지원 ({r.frame.frame_id})")
+    if isinstance(r, PartRegion):
+        return {
+            "type": "part_region",
+            "frame": IMAGE_FRAME.frame_id,
+            "outer": [[float(x), float(y)] for x, y in r.outer],
+            "holes": [[[float(x), float(y)] for x, y in h] for h in r.holes],
+        }
     if isinstance(r, BeadPath):
         # ROI와 같이 실수로 적는다 (저장 전 왕복 확인이 같게 나오도록)
         segments: list[dict[str, object]] = []
@@ -438,6 +446,13 @@ def _align_v10_to_v11(config: dict[str, object]) -> dict[str, object]:
     return {**config, "rim_outline": False}
 
 
+def _align_v12_to_v13(config: dict[str, object]) -> dict[str, object]:
+    """영상 정렬 설정 12 → 13: 부품 영역 회전 찾는 범위(10°)를 더한다 (12/16). 부품 영역이 없으면 쓰지 않음."""
+    if "region_turn" in config:
+        raise _bad("image_align 설정 12에 부품 영역 회전 찾는 범위가 있음 (설정 13부터 있는 파라미터)")
+    return {**config, "region_turn": 10.0}
+
+
 def _align_v11_to_v12(config: dict[str, object]) -> dict[str, object]:
     """영상 정렬 설정 11 → 12: 테두리 먼저 맞춤(끔 = 예전과 같음)을 더한다 (12/11)."""
     if "rim_first" in config:
@@ -686,6 +701,7 @@ _CONFIG_UPGRADES: dict[tuple[str, str], tuple[str, Callable[[dict[str, object]],
     ("image_align", "9"): ("10", _align_v9_to_v10),
     ("image_align", "10"): ("11", _align_v10_to_v11),
     ("image_align", "11"): ("12", _align_v11_to_v12),
+    ("image_align", "12"): ("13", _align_v12_to_v13),
     ("coverage", "1"): ("2", _coverage_v1_to_v2),
     ("coverage", "2"): ("3", _coverage_v2_to_v3),
     ("coverage", "3"): ("4", _coverage_v3_to_v4),
@@ -767,6 +783,27 @@ def _resource(doc: object, where: str, version: int) -> Resource:
         if d["frame"] != IMAGE_FRAME.frame_id:
             raise DomainError(ErrorCode.NOT_SUPPORTED, f"{where}: 영상 좌표계가 아닌 ROI는 미지원 ({d['frame']!r})")
         return _rect(d, where)
+    if kind == "part_region":
+        if version < PART_REGION_SINCE:
+            raise _bad(f"{where}: 부품 영역은 schema_version {PART_REGION_SINCE}부터 (이 파일 {version})")
+        d = _fields(doc, ("type", "frame", "outer", "holes"), where)
+        if d["frame"] != IMAGE_FRAME.frame_id:
+            raise DomainError(
+                ErrorCode.NOT_SUPPORTED, f"{where}: 영상 좌표계가 아닌 부품 영역은 미지원 ({d['frame']!r})"
+            )
+
+        def points(v: object, at: str) -> tuple[tuple[float, float], ...]:
+            if not isinstance(v, list) or not all(isinstance(p, list) and len(p) == 2 for p in v):
+                raise _bad(f"{at}: [x, y] 목록이어야 함")
+            return tuple((_number(p[0], f"{at}.x"), _number(p[1], f"{at}.y")) for p in v)
+
+        holes = d["holes"]
+        if not isinstance(holes, list):
+            raise _bad(f"{where}.holes: 목록이어야 함")
+        return PartRegion(
+            points(d["outer"], f"{where}.outer"),
+            tuple(points(h, f"{where}.holes[{j}]") for j, h in enumerate(holes)),
+        )
     if kind == "bead_path":
         path_keys: tuple[str, ...] = ("type", "frame", "segments")
         if "keep_out" in doc:

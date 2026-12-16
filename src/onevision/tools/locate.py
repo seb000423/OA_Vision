@@ -142,6 +142,21 @@
    맞게 NG, 양품 1126_good_003·010 틀리게 NG). 단면 설정(r9)으로 단면 37장은 켜도 판정 같음.
    넓게 찾기를 통째로 끄면 웨이브핀 기준사진 정답 74 → 51, 12/10 양품 4장이 검사 불가라 그 방법은 안 씀.
 
+15. 부품 영역 (12/16 사용자): 기준 영상 위에 사람이 그린 부품 영역(다각형)과 제외 영역이 레시피에 있으면, 위
+   1~14 (테두리 · 윤곽) 대신 영역 안 무늬만으로 맞춘다. 직사각형 테두리가 없는 부품(원형 · ㄱ자), 부품보다 큰
+   지그 위에 놓인 부품, 경계가 흐린 부품도 맞추려고 (12/16 그림 부품 7가지: 지금 방식 OK 3 → 7, 어긋남 0.1 px 안).
+   ① 넓게 찾기: 1/8 영상에서 영역 안 무늬를 영상 전체에서 찾음 (회전 ± '부품 영역 회전 찾는 범위' 2.5° 간격 ×
+      크기 '세팅 크기 비율' ± 허용 크기 변화 0.04 간격, 정규화 상관).
+   ② 미세 맞춤: 찾은 자리로 영상을 옮긴 뒤 영역 안만 ECC. 1/4 크기 이동·회전 → 1/2 크기 이동·회전·크기
+      (닮음꼴로 고쳐 씀). 정렬 점수 = 마지막 ECC 점수 (영역 안이 기준 영상과 같은 정도).
+   ③ 빠르게: 같은 기준 영상으로 바로 전에 맞춘 자리에서 ②만 먼저 해 보고, 점수가 0.6 이상이면 ①을 하지 않는다
+      (로봇이 거의 같은 자리에 놓음). 첫 장 · 레시피를 바꾼 뒤 · 점수가 낮으면 ①부터.
+   12/16 현장 ② 사진 27장 (컨테이너): 지금 방식 0.21 s, ①+② 0.39 s, ③ 0.14 s (첫 장 · 다시 찾을 때만 ①).
+   우리 부품 (테두리에서 채운 영역 − 안쪽 90 px 제외): 12/14 236장 + 12/15 가짜 26 · 진짜 33장 = 387번 판정 모두 같음,
+   부품 중심 차이 0.7 px 안. 제외 영역 없이 슬롯 안까지 넣으면 웨이브핀 · 단면 면이 바뀔 때 틀림 → 꼭 뺀다.
+   크기 비율 · 정렬 최소 점수 · 놓은 자리 보정은 그대로 쓰고, 뒤집힘(4) · 회전 허용 범위(6)는 쓰지 않는다
+   (회전은 영역 회전 찾는 범위 안에서만 찾음).
+
 한계: 원근(부품이 기울어 옆면이 보임)은 바로잡지 않는다 (19장 모두 윤곽 크기 차이 0.5% 안이라 영향 작음).
 테두리 폭을 쓰면 뒤집힘 판단도 테두리 모양만 본다 (테두리가 앞뒤 대칭이면 180° 뒤집힌 채 맞출 수 있음).
 """
@@ -154,7 +169,7 @@ import numpy as np
 import numpy.typing as npt
 
 from onevision.domain.errors import DomainError, ErrorCode
-from onevision.domain.geometry import Unit
+from onevision.domain.geometry import PartRegion, Unit
 from onevision.domain.measurement import Limits, Measurement
 from onevision.domain.tool import ParamSpec, ParamValue, PortSpec, PortType, ToolCategory, ToolSpec
 from onevision.tools.base import Image, frozen, image_input
@@ -189,6 +204,11 @@ _RIM_TRIES = (1.0, 0.5, 2.0)  # 닫힌 테두리가 안 나오면 경계 세기�
 _RIM_AREA = 0.02  # 테두리 안쪽 넓이가 영상의 이 비율보다 작으면 부품이 아님 (슬롯 구멍 하나는 약 1%)
 _RIM_FILL = 0.9  # 안쪽 넓이 ÷ 감싸는 직사각형 넓이가 이보다 작으면 직사각형 부품 테두리가 아님
 _RIM_PAD = 20.0  # 안쪽 경계에서 바깥으로 이만큼 넓혀 테두리 선까지 윤곽에 넣음 (화소)
+# 부품 영역 (위 설명 15)
+_REGION_COARSE = 1 / 8
+_REGION_TURN_STEP = 2.5
+_REGION_ZOOM_STEP = 0.04
+_REGION_KEEP = 0.6  # 바로 전 자리에서 미세 맞춤만 한 점수가 이 값 이상이면 넓게 찾지 않음
 _RIM_NEAR = (
     80.0  # 테두리로 못 맞추면 기준 테두리 윤곽을 이만큼 넓힌 안의 경계로 다시 잡음 (화소, 자리 변동 44의 약 2배)
 )
@@ -399,6 +419,100 @@ def _to_3x3(m: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
     return np.vstack([m, [0.0, 0.0, 1.0]])
 
 
+def region_mask(shape: tuple[int, ...], region: PartRegion) -> Image:
+    """부품 영역 − 제외 영역 = 255 (기준 영상 좌표)."""
+    mask = np.zeros(shape[:2], np.uint8)
+    cv2.fillPoly(mask, [np.round(np.array(region.outer)).astype(np.int32)], 255)
+    for hole in region.holes:
+        cv2.fillPoly(mask, [np.round(np.array(hole)).astype(np.int32)], 0)
+    return mask
+
+
+def _similar(zoom: float, turn: float, tx: float, ty: float) -> npt.NDArray[np.float64]:
+    c, s = zoom * math.cos(turn), zoom * math.sin(turn)
+    return np.array([[c, -s, tx], [s, c, ty]], np.float64)
+
+
+def _then(a: npt.NDArray[np.float64], b: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """p → a(b(p))."""
+    return (_to_3x3(a) @ _to_3x3(b))[:2]
+
+
+def region_coarse(
+    image: Image, reference: Image, mask: Image, turn: float, zooms: tuple[float, ...]
+) -> tuple[float, npt.NDArray[np.float64]]:
+    """위 설명 15 ①: (상관 점수, 기준 → 입력 변환)."""
+    x, y, w, h = cv2.boundingRect(mask)
+    cx, cy = x + w / 2.0, y + h / 2.0
+    k = _REGION_COARSE
+    ref = np.asarray(cv2.resize(reference, None, fx=k, fy=k, interpolation=cv2.INTER_AREA), np.float32)
+    img = np.asarray(cv2.resize(image, None, fx=k, fy=k, interpolation=cv2.INTER_AREA), np.float32)
+    small_mask = cv2.resize(mask, (ref.shape[1], ref.shape[0]), interpolation=cv2.INTER_NEAREST)
+    r = int(math.hypot(w, h) * k * max(zooms) / 2) + 2
+    if 2 * r > min(img.shape[:2]):
+        r = min(img.shape[:2]) // 2 - 1
+    c = (cx * k, cy * k)
+    best = (-2.0, 0.0, 1.0, cx, cy)
+    steps = max(1, round(turn / _REGION_TURN_STEP))
+    for i in range(-steps, steps + 1):
+        angle = turn * i / steps
+        for zoom in zooms:
+            m = np.asarray(cv2.getRotationMatrix2D(c, angle, zoom), np.float64)
+            m[:, 2] += np.array([r - c[0], r - c[1]])
+            template = cv2.warpAffine(ref, m, (2 * r, 2 * r))
+            template_mask = cv2.warpAffine(small_mask, m, (2 * r, 2 * r), flags=cv2.INTER_NEAREST)
+            if not cv2.countNonZero(template_mask):
+                continue
+            alike = cv2.matchTemplate(img, template, cv2.TM_CCOEFF_NORMED, mask=template_mask)
+            alike[~np.isfinite(alike)] = -2.0
+            _, value, _, at = cv2.minMaxLoc(alike)
+            if value > best[0]:
+                best = (float(value), angle, zoom, (at[0] + r) / k, (at[1] + r) / k)
+    value, angle, zoom, ox, oy = best
+    m = _similar(zoom, math.radians(-angle), 0.0, 0.0)
+    m[:, 2] = (ox - (m[0, 0] * cx + m[0, 1] * cy), oy - (m[1, 0] * cx + m[1, 1] * cy))
+    return value, m
+
+
+def region_refine(
+    image: Image, reference: Image, mask: Image, start: npt.NDArray[np.float64]
+) -> tuple[float, npt.NDArray[np.float64]]:
+    """위 설명 15 ②: 시작 변환(기준 → 입력)에서 영역 안만 ECC로 다듬음. (점수, 변환). 실패하면 (0, 시작 변환)."""
+    matrix = start.copy()
+    score = 0.0
+    for k in (0.25, 0.5):
+        ref = np.asarray(cv2.resize(reference, None, fx=k, fy=k, interpolation=cv2.INTER_AREA), np.float32)
+        size = (ref.shape[1], ref.shape[0])
+        small_mask = cv2.resize(mask, size, interpolation=cv2.INTER_NEAREST)
+        scaled = np.diag([k, k, 1.0]) @ _to_3x3(matrix) @ np.diag([1 / k, 1 / k, 1.0])
+        small = np.asarray(cv2.resize(image, None, fx=k, fy=k, interpolation=cv2.INTER_AREA), np.float32)
+        placed = cv2.warpAffine(small, scaled[:2], size, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        # 영역을 둘러싼 사각형만 잘라서 맞춤 (빠름). 잘린 좌표 → 전체 좌표로 되돌림
+        x, y, w, h = cv2.boundingRect(small_mask)
+        pad = 8
+        x0, y0 = max(0, x - pad), max(0, y - pad)
+        x1, y1 = min(size[0], x + w + pad), min(size[1], y + h + pad)
+        criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60 if k < 0.5 else 20, 1e-5)
+        try:
+            found, step = cv2.findTransformECC(
+                np.ascontiguousarray(ref[y0:y1, x0:x1]),
+                np.ascontiguousarray(placed[y0:y1, x0:x1]),
+                np.eye(2, 3, dtype=np.float32),
+                cv2.MOTION_EUCLIDEAN,
+                criteria,
+                np.ascontiguousarray(small_mask[y0:y1, x0:x1]),
+                5,
+            )
+        except cv2.error:
+            return 0.0, start
+        score = float(found)
+        shift = np.array([[1.0, 0.0, x0], [0.0, 1.0, y0], [0.0, 0.0, 1.0]])
+        fix = (shift @ _to_3x3(np.asarray(step, np.float64)) @ np.linalg.inv(shift))[:2]
+        fix[:, 2] /= k
+        matrix = _then(matrix, fix)
+    return score, matrix
+
+
 class ImageAlign:
     """입력 영상을 기준 영상 자리·각도에 맞춰 돌리고 옮긴 영상을 낸다.
 
@@ -408,6 +522,9 @@ class ImageAlign:
 
     def __init__(self) -> None:
         self._cached: dict[bool, tuple[object, float, Outline]] = {}  # 부품 테두리로 잡은 것인지 → 기억한 윤곽
+        # 부품 영역 (위 설명 15): (기준 영상, 영역) → 마스크, 기준 영상 → 바로 전에 맞춘 변환
+        self._region: tuple[object, PartRegion, Image] | None = None
+        self._last: tuple[object, npt.NDArray[np.float64]] | None = None
 
     spec = ToolSpec(
         "image_align",
@@ -421,11 +538,15 @@ class ImageAlign:
         # 설정 9: 넓게 찾기 (11/29). 설정 10: 정밀 맞춤 생략 점수 (12/10, 0 = 안 씀).
         # 설정 11: 부품 테두리로 윤곽 잡기 (12/10, 끔 = 예전과 같음).
         # 설정 12: 테두리 먼저 맞춤 (12/11, 끔 = 예전과 같음).
+        # 설정 13: 부품 영역 회전 찾는 범위 (12/16, 부품 영역이 없으면 안 씀).
         # 예전 레시피는 불러올 때 0·180·끔·0·1·끔·끔·끔을 넣음 = 예전과 같은 동작 (storage/recipe_file.py)
-        "12",
+        "13",
         (
             PortSpec("image", PortType.IMAGE, "입력 영상"),
             PortSpec("reference", PortType.IMAGE, "기준 영상", resource_only=True),
+            PortSpec(
+                "region", PortType.REGION, "부품 영역 (없으면 부품 테두리 · 윤곽)", resource_only=True, optional=True
+            ),
         ),
         (PortSpec("image", PortType.IMAGE, "정렬 영상"), PortSpec("view", PortType.IMAGE, "윤곽 보기", VIEW_LEGEND)),
         (
@@ -586,6 +707,18 @@ class ImageAlign:
                 "기준 영상과 안쪽 무늬가 다른 면(예: 웨이브핀 설정으로 단면 검사)을 같은 설정으로 검사할 때 켬. "
                 "켜고 끌 때 정상·불량 사진으로 판정을 다시 확인",
             ),
+            ParamSpec(
+                "region_turn",
+                "부품 영역 회전 찾는 범위",
+                float,
+                10.0,
+                0.0,
+                90.0,
+                Unit.DEG,
+                "부품 영역이 있을 때만 씀. 기준 영상보다 이 각도까지 돌아간 부품을 찾음. 넓힐수록 다시 찾을 때 느려짐 "
+                "(평소에는 바로 전 자리에서 맞추므로 영향 없음)",
+                step=1.0,
+            ),
         ),
     )
 
@@ -594,9 +727,14 @@ class ImageAlign:
     ) -> tuple[tuple[Measurement, ...], dict[str, object]]:
         image = image_input(inputs, "image")
         reference = image_input(inputs, "reference")
+        region = inputs.get("region")
+        if region is not None and not isinstance(region, PartRegion):
+            raise DomainError(ErrorCode.INVALID_VALUE, f"부품 영역 입력이 PartRegion이 아님 ({type(region).__name__})")
         max_angle = float(config["max_angle"])
         match_scale = bool(config["match_scale"])
-        score, matrix, zoom, sharp, found, ref, warp = self._solve(image, reference, config)
+        score, matrix, zoom, sharp, found, ref, warp = self._solve(image, reference, config, region)
+        if region is not None:
+            max_angle = float(config["region_turn"])
         cx, cy = matrix @ np.array([ref[0], ref[1], 1.0])
         h, w = image.shape
         aligned = cv2.warpAffine(image, warp, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
@@ -638,11 +776,13 @@ class ImageAlign:
         return score, warp
 
     def _solve(
-        self, image: Image, reference: Image, config: Mapping[str, ParamValue]
+        self, image: Image, reference: Image, config: Mapping[str, ParamValue], region: PartRegion | None = None
     ) -> tuple[float, npt.NDArray[np.float64], float, Image, Outline, Outline, npt.NDArray[np.float64]]:
         """(점수, 맞춘 변환, 배율, 쓴 경계 그림, 찾은 윤곽, 기준 윤곽, 놓은 자리 보정까지 넣은 변환)."""
         if reference.shape != image.shape:
             raise DomainError(ErrorCode.INVALID_VALUE, f"기준 영상 크기 {reference.shape} ≠ 입력 {image.shape}")
+        if region is not None:
+            return self._place(self._solve_region(image, reference, config, region), config)
         strength = float(config["edge_strength"])
         border = int(config["border_width"])
         max_angle = float(config["max_angle"])
@@ -714,6 +854,12 @@ class ImageAlign:
             if solved is None or whole[0] > solved[0]:
                 solved = whole
         assert solved is not None  # rim을 끄면 ③이 꼭 돌고, 켜면 ①~③ 중 하나는 답을 냄
+        return self._place(solved, config)
+
+    @staticmethod
+    def _place(
+        solved: _Solved, config: Mapping[str, ParamValue]
+    ) -> tuple[float, npt.NDArray[np.float64], float, Image, Outline, Outline, npt.NDArray[np.float64]]:
         score, matrix, zoom, sharp, found, ref = solved
         # 기준 윤곽 중심이 입력 영상 어디로 갔는지 = 부품이 옮겨진 양
         cx, cy = matrix @ np.array([ref[0], ref[1], 1.0])
@@ -725,6 +871,48 @@ class ImageAlign:
         warp = matrix.copy()
         warp[:, 2] -= matrix[:, :2] @ comp
         return score, matrix, zoom, sharp, found, ref, warp
+
+    def _solve_region(
+        self, image: Image, reference: Image, config: Mapping[str, ParamValue], region: PartRegion
+    ) -> _Solved:
+        """위 설명 15. 바로 전 자리에서 미세 맞춤 → 점수가 낮으면 넓게 찾기부터."""
+        if self._region is None or self._region[0] is not reference or self._region[1] != region:
+            if not region.fits_in(reference.shape[1], reference.shape[0]):
+                raise DomainError(ErrorCode.INVALID_VALUE, "부품 영역이 기준 영상 밖으로 나감")
+            mask = region_mask(reference.shape, region)
+            if cv2.countNonZero(mask) < _MIN_SIDE * _MIN_SIDE:
+                raise DomainError(ErrorCode.INVALID_VALUE, "부품 영역이 너무 작음 (제외 영역을 빼고 남은 넓이)")
+            self._region = (reference, region, mask)
+            self._last = None
+        mask = self._region[2]
+        score, matrix = 0.0, np.eye(2, 3)
+        if self._last is not None and self._last[0] is reference:
+            score, matrix = region_refine(image, reference, mask, self._last[1])
+        if score < _REGION_KEEP:
+            if bool(config["match_scale"]):
+                low, high = _scale_bounds(config).lower, _scale_bounds(config).upper
+                assert low is not None and high is not None
+                n = max(1, math.ceil((high - low) / _REGION_ZOOM_STEP))
+                zooms = tuple(low + (high - low) * i / n for i in range(n + 1))
+            else:
+                zooms = (1.0,)
+            _, start = region_coarse(image, reference, mask, float(config["region_turn"]), zooms)
+            score, matrix = region_refine(image, reference, mask, start)
+        if score >= float(config["min_score"]):
+            self._last = (reference, matrix)
+        zoom = math.hypot(matrix[0, 0], matrix[1, 0])
+        outer = np.array(region.outer, np.float32)
+        (cx, cy), (w, h), angle = cv2.minAreaRect(outer)
+        if w < h:
+            w, h, angle = h, w, angle + 90
+        ref: Outline = (cx, cy, w, h, _half_turn(angle))
+        placed = (np.c_[outer, np.ones(len(outer))] @ matrix.T).astype(np.float32)
+        (fx, fy), (fw, fh), fa = cv2.minAreaRect(placed)
+        if fw < fh:
+            fw, fh, fa = fh, fw, fa + 90
+        found: Outline = (fx, fy, fw, fh, _half_turn(fa))
+        sharp = sharp_edges(image, float(config["edge_strength"]))
+        return score, matrix, 1.0 / zoom, sharp, found, ref
 
     def _match(
         self,
